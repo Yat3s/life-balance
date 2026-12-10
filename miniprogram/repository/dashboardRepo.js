@@ -72,6 +72,10 @@ export function fetchParkingSpace() {
   return cloudFunctionCall(FUNCTION_NAME, "fetchParkingSpace");
 }
 
+export function fetchParkingStatus() {
+  return cloudFunctionCall("parkingFunctions", "getParkingStatus");
+}
+
 export function fetchStockData() {
   return cloudFunctionCall("stockFunctions", "fetchStockData");
 }

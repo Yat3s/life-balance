@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "openapi": []
+  },
+  "triggers": [
+    {
+      "name": "morningCollectA",
+      "type": "timer",
+      "config": "0 * 7-11 * * 1-5 *"
+    },
+    {
+      "name": "morningCollectB",
+      "type": "timer",
+      "config": "0 0-30 12 * * 1-5 *"
+    },
+    {
+      "name": "dailyTrain",
+      "type": "timer",
+      "config": "0 30 6 * * 1-5 *"
+    },
+    {
+      "name": "dailyBacktest",
+      "type": "timer",
+      "config": "0 0 13 * * 1-5 *"
+    }
+  ]
+}
