@@ -161,3 +161,28 @@
 .bg-parking-indicator {
   background-color: #dee8fe;
 }
+
+.small-garage-row {
+  flex-wrap: wrap;
+}
+
+.small-garage-chip {
+  padding: 6rpx 16rpx;
+  border-radius: 999rpx;
+  background-color: rgba(165, 175, 201, 0.14);
+}
+
+.small-garage-count {
+  font-size: 26rpx;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.small-garage-count-low {
+  color: #ff593b;
+}
+
+.parking-prediction-active {
+  color: #3679ee;
+  font-weight: 500;
+}

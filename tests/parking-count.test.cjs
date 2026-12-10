@@ -34,10 +34,9 @@ function createHarness(storage = new Map(), storageUnavailable = false) {
         storage.set(key, { ...value });
       },
     },
-    fetchParkingSpace: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+    fetchParkingStatus: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
     fetchLastWeekParkingFullTime: async () => null,
     getWeekdayIndexStr: () => "一",
-    recordParkingFull() {},
     setTimeout: (callback, delay) => {
       timers.set(++timerId, { callback, at: now + delay });
       return timerId;
@@ -169,4 +168,98 @@ test("invalid cache and unavailable storage fall back without blocking live upda
     assert.equal(h.component.data.parkingSpace.b25.remaining, 100);
     assert.equal(h.component.data.loadingParkingSpace, false);
   }
+});
+
+test("renders B3 and B5 small garages with low-space flags and caches them", async () => {
+  const storage = new Map();
+  const h = createHarness(storage);
+  h.requests[0].resolve({
+    code: 0,
+    message: "success",
+    data: { b25: 80, zhongmeng: 40, b3: 15, b5: 2, prediction: { status: "idle" } },
+  });
+  await flush();
+  assert.equal(h.component.data.hasSmallGarageData, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.component.data.smallGarages)), [
+    { key: "b3", label: "B3 小地库", maxSpaces: 20, remaining: 15, isLow: false },
+    { key: "b5", label: "B5 小地库", maxSpaces: 20, remaining: 2, isLow: true },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(storage.get(CACHE_KEY))), {
+    b25: 80,
+    zhongmeng: 40,
+    b3: 15,
+    b5: 2,
+  });
+
+  h.detach();
+  const reopened = createHarness(storage);
+  assert.equal(reopened.component.data.hasSmallGarageData, true);
+  assert.equal(reopened.component.data.smallGarages.length, 2);
+});
+
+test("renders dynamic prediction states and falls back on warmup or idle", async () => {
+  const h = createHarness();
+  h.requests[0].resolve({
+    code: 0,
+    data: {
+      b25: 60,
+      zhongmeng: 40,
+      prediction: {
+        status: "active",
+        willFillProb: 0.92,
+        isFull: false,
+        predictedFullTime: "09:42",
+        p20FullTime: "09:35",
+        p80FullTime: "09:50",
+        remainingMins: 14.6,
+      },
+    },
+  });
+  await flush();
+  assert.equal(
+    h.component.data.predictionText,
+    "预计 B25 09:42 停满（约剩 15 分钟，区间 09:35–09:50）"
+  );
+
+  h.component.refresh();
+  h.requests[1].resolve({
+    code: 0,
+    data: {
+      b25: 200,
+      zhongmeng: 100,
+      prediction: { status: "active", willFillProb: 0.25, isFull: false },
+    },
+  });
+  await flush();
+  assert.equal(h.component.data.predictionText, "预计今日 B25 车位充足（停满概率 25%）");
+
+  h.component.refresh();
+  h.requests[2].resolve({
+    code: 0,
+    data: {
+      b25: 0,
+      zhongmeng: 10,
+      prediction: { status: "full", isFull: true, predictedFullTime: "09:38" },
+    },
+  });
+  await flush();
+  assert.equal(h.component.data.predictionText, "今日 B25 已于 09:38 停满");
+
+  h.component.refresh();
+  h.requests[3].resolve({
+    code: 0,
+    data: { b25: 400, zhongmeng: 150, prediction: { status: "warmup" } },
+  });
+  await flush();
+  assert.equal(h.component.data.predictionText, "");
+});
+
+test("service error envelopes preserve cached counts", async () => {
+  const storage = new Map([[CACHE_KEY, { b25: 90, zhongmeng: 30, b3: 10 }]]);
+  const h = createHarness(storage);
+  h.requests[0].resolve({ code: -1, message: "Upstream down", data: null });
+  await flush();
+  assert.equal(h.component.data.parkingSpace.b25.remaining, 90);
+  assert.equal(h.component.data.smallGarages[0].remaining, 10);
+  assert.equal(h.component.data.loadingParkingSpace, false);
 });

@@ -5,15 +5,68 @@ import {
 } from "../../pages/router";
 import {
   fetchLastWeekParkingFullTime,
-  fetchParkingSpace,
-  recordParkingFull,
+  fetchParkingStatus,
 } from "../../repository/dashboardRepo";
 
 const EMPTY_COLOR = "#3679EE";
 const BUSY_COLOR = "#FF593B";
 const SPACES_PER_INDICATOR = 45;
 const MIN_INDICATOR_DISPLAY_USED_PERCENT = 97;
+const SMALL_GARAGE_LOW_THRESHOLD = 3;
 const PARKING_CACHE_KEY = "parking-space:last-known:v1";
+
+const SMALL_GARAGE_CONFIG = [
+  { key: "b3", label: "B3 小地库", maxSpaces: 20 },
+  { key: "b5", label: "B5 小地库", maxSpaces: 20 },
+];
+
+function unwrapParkingResponse(response) {
+  if (!response || typeof response !== "object") {
+    throw new Error("Invalid parking response");
+  }
+  if (Object.prototype.hasOwnProperty.call(response, "code")) {
+    if (response.code !== 0 || !response.data) {
+      throw new Error(response.message || "Parking service error");
+    }
+    return response.data;
+  }
+  return response;
+}
+
+function parseOptionalCount(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 0) return null;
+  return num;
+}
+
+function formatPredictionText(prediction) {
+  if (!prediction || typeof prediction !== "object") return "";
+  if (prediction.status === "full" || prediction.isFull) {
+    return prediction.predictedFullTime
+      ? `今日 B25 已于 ${prediction.predictedFullTime} 停满`
+      : "今日 B25 已停满";
+  }
+  if (prediction.status !== "active") return "";
+
+  const prob = Number(prediction.willFillProb);
+  if (Number.isFinite(prob) && prob < 0.5) {
+    return `预计今日 B25 车位充足（停满概率 ${Math.round(prob * 100)}%）`;
+  }
+  if (prediction.predictedFullTime) {
+    const details = [];
+    if (Number.isFinite(Number(prediction.remainingMins))) {
+      details.push(`约剩 ${Math.max(0, Math.round(Number(prediction.remainingMins)))} 分钟`);
+    }
+    if (prediction.p20FullTime && prediction.p80FullTime) {
+      details.push(`区间 ${prediction.p20FullTime}–${prediction.p80FullTime}`);
+    }
+    return details.length
+      ? `预计 B25 ${prediction.predictedFullTime} 停满（${details.join("，")}）`
+      : `预计 B25 ${prediction.predictedFullTime} 停满`;
+  }
+  return "";
+}
 
 Component({
   options: {
@@ -27,6 +80,9 @@ Component({
     loadingParkingSpace: true,
     hasParkingData: false,
     parkingInitialized: false,
+    hasSmallGarageData: false,
+    smallGarages: [],
+    predictionText: "",
     parkingSpace: {
       b25: {
         remaining: 508,
@@ -66,9 +122,12 @@ Component({
       try {
         const cached = wx.getStorageSync(PARKING_CACHE_KEY);
         if (cached) {
+          const smallGarages = this.buildSmallGarages(cached);
           this.setData({
             parkingSpace: this.buildParkingData(cached),
             hasParkingData: true,
+            smallGarages,
+            hasSmallGarageData: smallGarages.length > 0,
           });
         }
       } catch (error) {
@@ -76,6 +135,23 @@ Component({
       }
       // Mount the reels only after restoring the starting value, avoiding a capacity flash.
       this.setData({ parkingInitialized: true });
+    },
+
+    buildSmallGarages(parkingSpaceData) {
+      const items = [];
+      SMALL_GARAGE_CONFIG.forEach((cfg) => {
+        const remaining = parseOptionalCount(parkingSpaceData?.[cfg.key]);
+        if (remaining !== null) {
+          items.push({
+            key: cfg.key,
+            label: cfg.label,
+            maxSpaces: cfg.maxSpaces,
+            remaining,
+            isLow: remaining <= SMALL_GARAGE_LOW_THRESHOLD,
+          });
+        }
+      });
+      return items;
     },
 
     buildParkingData(parkingSpaceData) {
@@ -165,33 +241,30 @@ Component({
 
     fetchParkingData() {
       const requestId = ++this._parkingRequestId;
-      return fetchParkingSpace().then((parkingSpaceData) => {
+      return fetchParkingStatus().then((response) => {
         if (this._parkingDetached || requestId !== this._parkingRequestId) return;
+        const parkingSpaceData = unwrapParkingResponse(response);
         const updatedParkingData = this.buildParkingData(parkingSpaceData);
-
-        // record parking full
-        const now = new Date();
-        if (now.getHours() >= 9 && now.getHours() <= 13) {
-          const leftSpace = parkingSpaceData.b25;
-          if (leftSpace <= 3) {
-            recordParkingFull(Date.now());
-          } else if (leftSpace <= 10) {
-            recordParkingFull(null, null, Date.now());
-          } else if (leftSpace <= 20) {
-            recordParkingFull(null, Date.now(), null);
-          }
-        }
+        const smallGarages = this.buildSmallGarages(parkingSpaceData);
+        const predictionText = formatPredictionText(parkingSpaceData.prediction);
 
         this.setData({
           parkingSpace: updatedParkingData,
+          smallGarages,
+          hasSmallGarageData: smallGarages.length > 0,
+          predictionText,
           loadingParkingSpace: false,
           hasParkingData: true,
         });
         try {
-          wx.setStorageSync(PARKING_CACHE_KEY, {
+          const cachePayload = {
             b25: updatedParkingData.b25.remaining,
             zhongmeng: updatedParkingData.zhongmeng.remaining,
+          };
+          smallGarages.forEach((item) => {
+            cachePayload[item.key] = item.remaining;
           });
+          wx.setStorageSync(PARKING_CACHE_KEY, cachePayload);
         } catch (error) {
           console.error("Failed to cache parking spaces:", error);
         }
