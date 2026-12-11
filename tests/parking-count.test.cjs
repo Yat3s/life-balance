@@ -181,8 +181,8 @@ test("renders B3 and B5 small garages with low-space flags and caches them", asy
   await flush();
   assert.equal(h.component.data.hasSmallGarageData, true);
   assert.deepEqual(JSON.parse(JSON.stringify(h.component.data.smallGarages)), [
-    { key: "b3", label: "B3 小地库", maxSpaces: 20, remaining: 15, isLow: false },
-    { key: "b5", label: "B5 小地库", maxSpaces: 20, remaining: 2, isLow: true },
+    { key: "b3", label: "B3 小地库", shortLabel: "B3", maxSpaces: 20, remaining: 15, isLow: false },
+    { key: "b5", label: "B5 小地库", shortLabel: "B5", maxSpaces: 20, remaining: 2, isLow: true },
   ]);
   assert.deepEqual(JSON.parse(JSON.stringify(storage.get(CACHE_KEY))), {
     b25: 80,
@@ -220,9 +220,47 @@ test("renders dynamic prediction states and falls back on warmup or idle", async
     h.component.data.predictionText,
     "预计 B25 09:42 停满（约剩 15 分钟，区间 09:35–09:50）"
   );
+  assert.deepEqual(JSON.parse(JSON.stringify(h.component.data.predictionBanner)), {
+    tone: "warn",
+    headline: "预计 B25 09:42 停满",
+    detail: "剩 15 分 · 09:35–09:50",
+    probPercent: 92,
+  });
+  assert.equal(h.component.data.highlightAlternative, true);
+  assert.equal(h.component.data.parkingSpace.b25.statusLevel, "warn");
 
   h.component.refresh();
   h.requests[1].resolve({
+    code: 0,
+    data: {
+      b25: 200,
+      zhongmeng: 100,
+      updatedAt: new Date(2026, 8, 28, 8, 42).getTime(),
+      prediction: {
+        status: "active",
+        willFillProb: 0.14,
+        isFull: false,
+        predictedFullTime: "10:15",
+      },
+    },
+  });
+  await flush();
+  assert.equal(
+    h.component.data.predictionText,
+    "预计今日 B25 车位充足（停满概率 14%，若满约 10:15）"
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(h.component.data.predictionBanner)), {
+    tone: "ok",
+    headline: "B25 今日车位充足",
+    detail: "停满概率 14% · 若满约 10:15",
+    probPercent: 14,
+  });
+  assert.equal(h.component.data.updatedAtText, "08:42");
+  assert.equal(h.component.data.highlightAlternative, false);
+  assert.equal(h.component.data.parkingSpace.b25.statusLevel, "ok");
+
+  h.component.refresh();
+  h.requests[2].resolve({
     code: 0,
     data: {
       b25: 200,
@@ -232,9 +270,15 @@ test("renders dynamic prediction states and falls back on warmup or idle", async
   });
   await flush();
   assert.equal(h.component.data.predictionText, "预计今日 B25 车位充足（停满概率 25%）");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.component.data.predictionBanner)), {
+    tone: "ok",
+    headline: "B25 今日车位充足",
+    detail: "停满概率 25%",
+    probPercent: 25,
+  });
 
   h.component.refresh();
-  h.requests[2].resolve({
+  h.requests[3].resolve({
     code: 0,
     data: {
       b25: 0,
@@ -244,14 +288,23 @@ test("renders dynamic prediction states and falls back on warmup or idle", async
   });
   await flush();
   assert.equal(h.component.data.predictionText, "今日 B25 已于 09:38 停满");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.component.data.predictionBanner)), {
+    tone: "full",
+    headline: "B25 已于 09:38 停满",
+    detail: "",
+    probPercent: 100,
+  });
+  assert.equal(h.component.data.highlightAlternative, true);
+  assert.equal(h.component.data.parkingSpace.b25.statusLevel, "low");
 
   h.component.refresh();
-  h.requests[3].resolve({
+  h.requests[4].resolve({
     code: 0,
     data: { b25: 400, zhongmeng: 150, prediction: { status: "warmup" } },
   });
   await flush();
   assert.equal(h.component.data.predictionText, "");
+  assert.equal(h.component.data.predictionBanner.headline, "");
 });
 
 test("service error envelopes preserve cached counts", async () => {
