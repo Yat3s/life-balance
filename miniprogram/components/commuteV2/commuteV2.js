@@ -13,11 +13,12 @@ const BUSY_COLOR = "#FF593B";
 const SPACES_PER_INDICATOR = 45;
 const MIN_INDICATOR_DISPLAY_USED_PERCENT = 97;
 const SMALL_GARAGE_LOW_THRESHOLD = 3;
+const B25_ALTERNATIVE_HIGHLIGHT_THRESHOLD = 50;
 const PARKING_CACHE_KEY = "parking-space:last-known:v1";
 
 const SMALL_GARAGE_CONFIG = [
-  { key: "b3", label: "B3 小地库", maxSpaces: 20 },
-  { key: "b5", label: "B5 小地库", maxSpaces: 20 },
+  { key: "b3", label: "B3 小地库", shortLabel: "B3", maxSpaces: 20 },
+  { key: "b5", label: "B5 小地库", shortLabel: "B5", maxSpaces: 20 },
 ];
 
 function unwrapParkingResponse(response) {
@@ -40,32 +41,95 @@ function parseOptionalCount(raw) {
   return num;
 }
 
-function formatPredictionText(prediction) {
-  if (!prediction || typeof prediction !== "object") return "";
+function formatHHmm(timestamp) {
+  const date =
+    timestamp !== null && timestamp !== undefined && Number.isFinite(Number(timestamp))
+      ? new Date(Number(timestamp))
+      : new Date();
+  if (Number.isNaN(date.getTime())) return "";
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function buildPredictionView(prediction) {
+  const empty = {
+    tone: "",
+    headline: "",
+    detail: "",
+    fullText: "",
+    probPercent: null,
+  };
+  if (!prediction || typeof prediction !== "object") return empty;
+
   if (prediction.status === "full" || prediction.isFull) {
-    return prediction.predictedFullTime
+    const fullText = prediction.predictedFullTime
       ? `今日 B25 已于 ${prediction.predictedFullTime} 停满`
       : "今日 B25 已停满";
+    return {
+      tone: "full",
+      headline: prediction.predictedFullTime
+        ? `B25 已于 ${prediction.predictedFullTime} 停满`
+        : "今日 B25 已停满",
+      detail: "",
+      fullText,
+      probPercent: 100,
+    };
   }
-  if (prediction.status !== "active") return "";
+
+  if (prediction.status !== "active") return empty;
 
   const prob = Number(prediction.willFillProb);
+  const probPercent = Number.isFinite(prob) ? Math.round(prob * 100) : null;
+
   if (Number.isFinite(prob) && prob < 0.5) {
-    return `预计今日 B25 车位充足（停满概率 ${Math.round(prob * 100)}%）`;
+    const detailParts = [`停满概率 ${probPercent}%`];
+    if (prediction.predictedFullTime) {
+      detailParts.push(`若满约 ${prediction.predictedFullTime}`);
+    }
+    const fullText = prediction.predictedFullTime
+      ? `预计今日 B25 车位充足（停满概率 ${probPercent}%，若满约 ${prediction.predictedFullTime}）`
+      : `预计今日 B25 车位充足（停满概率 ${probPercent}%）`;
+    return {
+      tone: "ok",
+      headline: "B25 今日车位充足",
+      detail: detailParts.join(" · "),
+      fullText,
+      probPercent,
+    };
   }
+
   if (prediction.predictedFullTime) {
-    const details = [];
+    const textDetails = [];
+    const compactDetails = [];
     if (Number.isFinite(Number(prediction.remainingMins))) {
-      details.push(`约剩 ${Math.max(0, Math.round(Number(prediction.remainingMins)))} 分钟`);
+      const mins = Math.max(0, Math.round(Number(prediction.remainingMins)));
+      textDetails.push(`约剩 ${mins} 分钟`);
+      compactDetails.push(`剩 ${mins} 分`);
     }
     if (prediction.p20FullTime && prediction.p80FullTime) {
-      details.push(`区间 ${prediction.p20FullTime}–${prediction.p80FullTime}`);
+      textDetails.push(`区间 ${prediction.p20FullTime}–${prediction.p80FullTime}`);
+      compactDetails.push(`${prediction.p20FullTime}–${prediction.p80FullTime}`);
     }
-    return details.length
-      ? `预计 B25 ${prediction.predictedFullTime} 停满（${details.join("，")}）`
+    const fullText = textDetails.length
+      ? `预计 B25 ${prediction.predictedFullTime} 停满（${textDetails.join("，")}）`
       : `预计 B25 ${prediction.predictedFullTime} 停满`;
+    return {
+      tone: "warn",
+      headline: `预计 B25 ${prediction.predictedFullTime} 停满`,
+      detail: compactDetails.join(" · "),
+      fullText,
+      probPercent,
+    };
   }
-  return "";
+
+  return empty;
+}
+
+function getSpaceStatusLevel(remaining, remainingPercent) {
+  if (remaining === 0 || remainingPercent <= 10) return "low";
+  if (remainingPercent <= 25) return "warn";
+  return "ok";
 }
 
 Component({
@@ -83,10 +147,20 @@ Component({
     hasSmallGarageData: false,
     smallGarages: [],
     predictionText: "",
+    predictionBanner: {
+      tone: "",
+      headline: "",
+      detail: "",
+      probPercent: null,
+    },
+    updatedAtText: "",
+    highlightAlternative: false,
     parkingSpace: {
       b25: {
         remaining: 508,
         usedPercent: 0,
+        remainingPercent: 100,
+        statusLevel: "ok",
         initialColor: EMPTY_COLOR,
         finalColor: EMPTY_COLOR,
         remainingIndicatorCount: 0,
@@ -95,6 +169,8 @@ Component({
       zhongmeng: {
         remaining: 205,
         usedPercent: 0,
+        remainingPercent: 100,
+        statusLevel: "ok",
         initialColor: EMPTY_COLOR,
         finalColor: EMPTY_COLOR,
         remainingIndicatorCount: 0,
@@ -122,12 +198,15 @@ Component({
       try {
         const cached = wx.getStorageSync(PARKING_CACHE_KEY);
         if (cached) {
+          const parkingSpace = this.buildParkingData(cached);
           const smallGarages = this.buildSmallGarages(cached);
           this.setData({
-            parkingSpace: this.buildParkingData(cached),
+            parkingSpace,
             hasParkingData: true,
             smallGarages,
             hasSmallGarageData: smallGarages.length > 0,
+            highlightAlternative:
+              parkingSpace.b25.remaining <= B25_ALTERNATIVE_HIGHLIGHT_THRESHOLD,
           });
         }
       } catch (error) {
@@ -145,6 +224,7 @@ Component({
           items.push({
             key: cfg.key,
             label: cfg.label,
+            shortLabel: cfg.shortLabel,
             maxSpaces: cfg.maxSpaces,
             remaining,
             isLow: remaining <= SMALL_GARAGE_LOW_THRESHOLD,
@@ -174,13 +254,17 @@ Component({
           Math.floor((used / maxSpaces) * 100) < 100
             ? MIN_INDICATOR_DISPLAY_USED_PERCENT
             : Math.floor((used / maxSpaces) * 100);
-        const remainingPercent = Math.floor((remaining / maxSpaces) * 100);
+        const remainingPercent = Math.min(
+          100,
+          Math.max(0, Math.floor((remaining / maxSpaces) * 100))
+        );
 
         updatedParkingData[key] = {
           remaining,
           used,
           usedPercent,
           remainingPercent,
+          statusLevel: getSpaceStatusLevel(remaining, remainingPercent),
           initialColor: EMPTY_COLOR,
           finalColor: usedPercent >= 90 ? BUSY_COLOR : EMPTY_COLOR,
           indicatorCount,
@@ -246,13 +330,26 @@ Component({
         const parkingSpaceData = unwrapParkingResponse(response);
         const updatedParkingData = this.buildParkingData(parkingSpaceData);
         const smallGarages = this.buildSmallGarages(parkingSpaceData);
-        const predictionText = formatPredictionText(parkingSpaceData.prediction);
+        const predictionView = buildPredictionView(parkingSpaceData.prediction);
+        const updatedAtText = formatHHmm(parkingSpaceData.updatedAt);
+        const highlightAlternative =
+          updatedParkingData.b25.remaining <= B25_ALTERNATIVE_HIGHLIGHT_THRESHOLD ||
+          predictionView.tone === "warn" ||
+          predictionView.tone === "full";
 
         this.setData({
           parkingSpace: updatedParkingData,
           smallGarages,
           hasSmallGarageData: smallGarages.length > 0,
-          predictionText,
+          predictionText: predictionView.fullText,
+          predictionBanner: {
+            tone: predictionView.tone,
+            headline: predictionView.headline,
+            detail: predictionView.detail,
+            probPercent: predictionView.probPercent,
+          },
+          updatedAtText,
+          highlightAlternative,
           loadingParkingSpace: false,
           hasParkingData: true,
         });

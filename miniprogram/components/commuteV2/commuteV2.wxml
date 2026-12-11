@@ -1,74 +1,114 @@
-<view class="p-4 rounded-xl bg-home-card">
-  <!-- Parking -->
-  <view bindtap="refresh">
-    <view class="flex flex-col gap-4 items-start justify-between">
-      <view class="flex w-full items-center gap-12">
-        <!-- B25 -->
-        <view class="flex flex-col gap-2dot5 items-start">
-          <view class="">
-            <view class="text-xs text-card mb-0dot5">B25 - 剩余车位</view>
-            <view class="flex items-baseline">
-              <view class="parking-count text-2dot5xl font-bold {{hasParkingData && parkingSpace.b25.remaining === 0 ? 'text-card' : ''}}">
-                <rolling-number wx:if="{{parkingInitialized}}" value="{{parkingSpace.b25.remaining}}" />
-              </view>
-              <view class="text-card text-xs ml-0dot5">/{{parkingConfig.b25.maxSpaces}}</view>
-            </view>
-          </view>
-          <!-- Indicators -->
-          <parkingSpaceIndicator isLoading="{{loadingParkingSpace}}" targetProgress="{{parkingSpace.b25.usedPercent}}" indicatorsCount="{{parkingSpace.b25.indicatorCount}}" />
+<view class="parking-card rounded-xl bg-home-card" bindtap="refresh">
+  <!-- Top Prediction Banner -->
+  <view
+    wx:if="{{predictionBanner.headline}}"
+    class="parking-banner parking-banner-{{predictionBanner.tone}}"
+  >
+    <view class="parking-banner-main">
+      <view class="parking-banner-dot parking-dot-{{predictionBanner.tone}}"></view>
+      <view class="parking-banner-texts">
+        <text class="parking-banner-headline">{{predictionBanner.headline}}</text>
+        <text wx:if="{{predictionBanner.detail}}" class="parking-banner-detail">{{predictionBanner.detail}}</text>
+      </view>
+    </view>
+    <view class="parking-banner-meta">
+      <text wx:if="{{updatedAtText}}">{{updatedAtText}}</text>
+      <text class="parking-refresh-glyph {{loadingParkingSpace ? 'animation-rotate' : ''}}">↻</text>
+    </view>
+  </view>
+  <view wx:elif="{{lastParkingFullTimeStr}}" class="parking-banner parking-banner-neutral">
+    <view class="parking-banner-main">
+      <view class="parking-banner-dot parking-dot-neutral"></view>
+      <text class="parking-banner-headline">{{lastParkingFullTimeStr}}</text>
+    </view>
+    <view class="parking-banner-meta">
+      <text wx:if="{{updatedAtText}}">{{updatedAtText}}</text>
+      <text class="parking-refresh-glyph {{loadingParkingSpace ? 'animation-rotate' : ''}}">↻</text>
+    </view>
+  </view>
+  <view wx:else class="parking-banner parking-banner-neutral">
+    <view class="shine w-40 h-4"></view>
+  </view>
+
+  <!-- Split Dashboard by Physical Zone -->
+  <view class="parking-split">
+    <!-- Left Zone: Campus Main (B25/B26 + B3/B5) -->
+    <view class="parking-zone parking-zone-main">
+      <view>
+        <view class="parking-zone-head">
+          <text class="parking-zone-name">B25 / B26</text>
+          <text class="parking-zone-tag">园区本部</text>
         </view>
-        <!-- Zhongmeng -->
-        <view class="flex flex-col gap-2dot5 items-start">
-          <view class="">
-            <view class="text-xs text-card mb-0dot5">中盟 - 剩余车位</view>
-            <view class="flex items-baseline">
-              <view class="parking-count text-2dot5xl font-bold {{hasParkingData && parkingSpace.zhongmeng.remaining === 0 ? 'text-card' : ''}}">
-                <rolling-number wx:if="{{parkingInitialized}}" value="{{parkingSpace.zhongmeng.remaining}}" />
-              </view>
-              <view class="text-card text-xs ml-0dot5">/{{parkingConfig.zhongmeng.maxSpaces}}</view>
-            </view>
+        <view class="parking-count-row">
+          <view class="parking-count parking-num parking-num-{{parkingSpace.b25.statusLevel}} {{hasParkingData && parkingSpace.b25.remaining === 0 ? 'parking-num-zero' : ''}}">
+            <rolling-number wx:if="{{parkingInitialized}}" value="{{parkingSpace.b25.remaining}}" />
           </view>
-          <!-- Indicators -->
-          <parkingSpaceIndicator isLoading="{{loadingParkingSpace}}" targetProgress="{{parkingSpace.zhongmeng.usedPercent}}" indicatorsCount="{{parkingSpace.zhongmeng.indicatorCount}}" />
+          <text class="parking-den">/{{parkingConfig.b25.maxSpaces}}</text>
+        </view>
+        <view class="parking-bar-track">
+          <view
+            class="parking-bar-fill parking-bar-{{parkingSpace.b25.statusLevel}}"
+            style="width: {{parkingSpace.b25.remainingPercent}}%;"
+          ></view>
         </view>
       </view>
+
       <!-- Small Garages (B3 / B5) -->
-      <view wx:if="{{hasSmallGarageData}}" class="small-garage-row flex items-center gap-2 w-full">
+      <view wx:if="{{hasSmallGarageData}}" class="small-garage-grid">
         <view
           wx:for="{{smallGarages}}"
           wx:key="key"
-          class="small-garage-chip flex items-baseline gap-1"
+          class="small-garage-chip"
         >
-          <text class="text-xs text-card">{{item.label}}</text>
-          <text class="small-garage-count {{item.isLow ? 'small-garage-count-low' : ''}}">{{item.remaining}}</text>
-          <text class="text-xs text-card">/{{item.maxSpaces}}</text>
+          <text class="small-garage-name">{{item.shortLabel}}</text>
+          <view class="small-garage-val-wrap">
+            <text class="small-garage-count {{item.isLow ? 'small-garage-count-low' : ''}}">{{item.remaining}}</text>
+            <text class="small-garage-den">/{{item.maxSpaces}}</text>
+          </view>
         </view>
       </view>
-      <block wx:if="{{predictionText}}">
-        <view class="text-xs parking-prediction-active">{{predictionText}}</view>
-      </block>
-      <block wx:elif="{{lastParkingFullTimeStr}}">
-        <view class="text-xs text-card">{{lastParkingFullTimeStr}}</view>
-      </block>
-      <block wx:else>
-        <view class="shine w-40 h-4"></view>
-      </block>
-      <block>
-        <!-- Divider -->
-        <view class="mt-1 border-dashed border-0 border-b-2 border-separator w-full"></view>
-        <!-- Parking Full Tip -->
-        <view class="flex items-center gap-2">
-          <view class="text-card text-xs">车位已满？</view>
-          <view bind:tap="toParkingTip" class="py-1 px-2 bg-link rounded-full flex items-center text-xs text-link">
-            其他停车方案
-          </view>
-          <view bind:tap="toShuttleTip" class="py-1 px-2 bg-link rounded-full flex items-center text-xs text-link">
-            <view>中盟</view>
-            <image class="w-3 h-3 mx-1" src="/images/ic_switch_blue.png"></image>
-            <view>B25 接驳车</view>
-          </view>
+    </view>
+
+    <!-- Right Zone: Zhongmeng (Independent + Shuttle) -->
+    <view class="parking-zone parking-zone-side">
+      <view>
+        <view class="parking-zone-head">
+          <text class="parking-zone-name">中盟</text>
+          <text class="parking-zone-tag">独立片区</text>
         </view>
-      </block>
+        <view class="parking-count-row">
+          <view class="parking-count parking-num parking-num-{{parkingSpace.zhongmeng.statusLevel}} {{hasParkingData && parkingSpace.zhongmeng.remaining === 0 ? 'parking-num-zero' : ''}}">
+            <rolling-number wx:if="{{parkingInitialized}}" value="{{parkingSpace.zhongmeng.remaining}}" />
+          </view>
+          <text class="parking-den">/{{parkingConfig.zhongmeng.maxSpaces}}</text>
+        </view>
+        <view class="parking-bar-track">
+          <view
+            class="parking-bar-fill parking-bar-{{parkingSpace.zhongmeng.statusLevel}}"
+            style="width: {{parkingSpace.zhongmeng.remainingPercent}}%;"
+          ></view>
+        </view>
+      </view>
+
+      <view catch:tap="toShuttleTip" class="parking-shuttle-btn">
+        <text>中盟</text>
+        <image class="parking-shuttle-icon" src="/images/ic_switch_blue.png"></image>
+        <text>B25 接驳车</text>
+      </view>
+    </view>
+  </view>
+
+  <!-- Compact Footer -->
+  <view class="parking-footer">
+    <text wx:if="{{predictionBanner.tone === 'warn' && predictionBanner.probPercent !== null}}" class="parking-footer-hint">停满概率 {{predictionBanner.probPercent}}% · 建议关注余位变化</text>
+    <text wx:elif="{{predictionBanner.tone === 'full'}}" class="parking-footer-hint">B25 已停满 · 可查看周边替代方案</text>
+    <text wx:else class="parking-footer-hint">点击卡片刷新实时余位</text>
+
+    <view
+      catch:tap="toParkingTip"
+      class="parking-footer-link {{highlightAlternative ? 'parking-footer-link-highlight' : ''}}"
+    >
+      其他停车方案 ›
     </view>
   </view>
 </view>
