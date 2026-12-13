@@ -289,6 +289,15 @@ test('seeded curves train model and morning timer produces live prediction + leg
   assert.ok(Math.abs(colRes.data.prediction.predictedFullMin - 565) <= 3);
   assert.ok(db.store.get(STATE_COLLECTION).has(DOC_LIVE_SNAPSHOT));
 
+  const firstTick = clock;
+  clock += 30000;
+  currentB25 = 104;
+  const secondTick = await service.handleEvent({ Type: 'Timer', TriggerName: 'morningCollectA' });
+  assert.equal(secondTick.code, 0);
+  const curveDoc = db.store.get(CURVES_COLLECTION).get('2026-12-07');
+  assert.equal(curveDoc.slots['120'], 100);
+  assert.deepEqual(curveDoc.samples, { [firstTick]: 100, [clock]: 104 });
+
   // Trigger again when B25 drops to 0 -> locks full time and syncs legacy parking-full
   clock = shanghaiMs(2026, 12, 7, 9, 25, 0);
   currentB25 = 0;
