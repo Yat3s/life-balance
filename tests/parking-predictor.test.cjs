@@ -25,7 +25,7 @@ test('weightedQuantile is unbiased for equal weights', () => {
   assert.ok(Math.abs(m2 - 4.0) < 1e-9, `got ${m2}`);
 });
 
-test('synthetic shift prediction tracks remaining time', () => {
+test('synthetic shift predictions match Rust golden vectors', () => {
   const days = [];
   const baseDate = '2026-09-07'; // Monday
   for (let w = 0; w < 10; w++) {
@@ -45,10 +45,67 @@ test('synthetic shift prediction tracks remaining time', () => {
   const model = trainModel(days, targetDate);
   assert.ok(model, 'model should train');
 
-  const pred = predictAt(model, 1, 9 * 60, 100.0, null, null);
-  assert.ok(pred && pred.predictedFullMin !== null);
-  assert.ok(Math.abs(pred.predictedFullMin - 565.0) <= 2.5, `got ${pred.predictedFullMin}`);
-  assert.ok(pred.willFillProb > 0.9);
+  const vectors = [
+    {
+      args: [1, 540, 100.0, null, null],
+      expected: {
+        isFull: false, p20FullMin: 565.0, p80FullMin: 565.0,
+        predictedFullMin: 565.0, remainingMins: 25.0, willFillProb: 1.0,
+      },
+    },
+    {
+      args: [1, 580, 60.0, null, 5.0],
+      expected: {
+        isFull: false, p20FullMin: null, p80FullMin: null,
+        predictedFullMin: null, remainingMins: null, willFillProb: 0.0,
+      },
+    },
+    {
+      args: [1, 540, 100.0, null, -1.0],
+      expected: {
+        isFull: false, p20FullMin: 565.0, p80FullMin: 565.0,
+        predictedFullMin: 565.0, remainingMins: 25.0, willFillProb: 1.0,
+      },
+    },
+    {
+      args: [1, 540, 0.0, null, null],
+      expected: {
+        isFull: true, p20FullMin: 540.0, p80FullMin: 540.0,
+        predictedFullMin: 540.0, remainingMins: 0.0, willFillProb: 1.0,
+      },
+    },
+    {
+      args: [1, 560, 8.0, 550, null],
+      expected: {
+        isFull: true, p20FullMin: 550.0, p80FullMin: 550.0,
+        predictedFullMin: 550.0, remainingMins: 0.0, willFillProb: 1.0,
+      },
+    },
+    {
+      args: [1, 745, 120.0, null, null],
+      expected: {
+        isFull: false, p20FullMin: null, p80FullMin: null,
+        predictedFullMin: null, remainingMins: null, willFillProb: 0.0,
+      },
+    },
+  ];
+
+  for (const { args, expected } of vectors) {
+    const pred = predictAt(model, ...args);
+    const label = `predictAt(${JSON.stringify(args)})`;
+    assert.ok(pred, `${label} should return a prediction`);
+    for (const [field, value] of Object.entries(expected)) {
+      const actual = pred[field];
+      if (typeof value === 'number') {
+        assert.ok(
+          Number.isFinite(actual) && Math.abs(actual - value) <= 1e-6,
+          `${label}.${field}: expected ${value}, got ${actual}`
+        );
+      } else {
+        assert.strictEqual(actual, value, `${label}.${field}`);
+      }
+    }
+  }
 });
 
 test('live tracker despikes glitches and locks full time', () => {
