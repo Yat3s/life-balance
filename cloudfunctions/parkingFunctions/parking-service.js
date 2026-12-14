@@ -16,6 +16,7 @@ const {
   REF_START_IDX,
   END_MIN,
   HISTORY_LOOKBACK_DAYS,
+  BACKTEST_HISTORY_DAYS,
   BACKTEST_EVAL_DAYS,
   buildDayCurvesFromDocs,
   trainModel,
@@ -34,7 +35,6 @@ const DOC_BACKTEST_B25 = 'backtest_b25';
 
 const CACHE_TTL_MS = 60 * 1000;
 const MAX_STALE_AGE_MS = 24 * 60 * 60 * 1000;
-const RETENTION_DAYS = 120;
 
 function formatPredictionOutput(rawPred, model, status) {
   if (!rawPred) {
@@ -120,6 +120,7 @@ function createParkingService({
         date: shParts.dateStr,
         weekday: shParts.weekday,
         slots: { [slotKey]: b25Free },
+        samples: { [shParts.ms]: b25Free },
         updatedAt: shParts.ms,
       });
       return;
@@ -132,6 +133,7 @@ function createParkingService({
       .update({
         data: {
           [`slots.${slotKey}`]: nextVal,
+          [`samples.${shParts.ms}`]: b25Free,
           updatedAt: shParts.ms,
         },
       });
@@ -301,8 +303,8 @@ function createParkingService({
       cachedModel = stored;
     }
 
-    // Prune curves older than RETENTION_DAYS (best-effort)
-    const pruneBefore = addDays(sh.dateStr, -RETENTION_DAYS);
+    // Keep the backtest warm-up window (best-effort).
+    const pruneBefore = addDays(sh.dateStr, -BACKTEST_HISTORY_DAYS);
     try {
       await db
         .collection(CURVES_COLLECTION)
@@ -324,14 +326,15 @@ function createParkingService({
 
   async function handleDailyBacktest() {
     const sh = getShanghaiParts(now());
-    const cutoffDate = addDays(sh.dateStr, -HISTORY_LOOKBACK_DAYS);
+    const cutoffDate = addDays(sh.dateStr, -BACKTEST_HISTORY_DAYS);
     const res = await db
       .collection(CURVES_COLLECTION)
       .where({ date: _.gte(cutoffDate) })
       .limit(100)
       .get();
     const docs = res && Array.isArray(res.data) ? res.data : [];
-    const days = buildDayCurvesFromDocs(docs);
+    const days = buildDayCurvesFromDocs(docs.filter((doc) =>
+      sh.minOfDay > END_MIN || doc.date < sh.dateStr));
     const reports = runCausalBacktest(days, BACKTEST_EVAL_DAYS);
 
     const payload = {

@@ -12,7 +12,9 @@ const {
   createLiveTracker,
   runCausalBacktest,
 } = require('../cloudfunctions/parkingFunctions/parking-predictor');
-const { addDays, getShanghaiParts } = require('../cloudfunctions/parkingFunctions/parking-time');
+const {
+  addDays, getShanghaiParts, isWeekday, weekdayFromDateStr,
+} = require('../cloudfunctions/parkingFunctions/parking-time');
 
 function shanghaiMs(y, m, d, hh, mm, ss = 0) {
   return Date.UTC(y, m - 1, d, hh - 8, mm, ss);
@@ -25,26 +27,36 @@ test('weightedQuantile is unbiased for equal weights', () => {
   assert.ok(Math.abs(m2 - 4.0) < 1e-9, `got ${m2}`);
 });
 
-test('synthetic shift predictions match Rust golden vectors', () => {
-  const days = [];
-  const baseDate = '2026-09-07'; // Monday
-  for (let w = 0; w < 10; w++) {
-    const dt = addDays(baseDate, w * 7);
-    const curve = new Array(GRID_LEN).fill(480.0);
-    for (let t = REF_START_IDX; t < GRID_LEN; t++) {
-      curve[t] = Math.max(0.0, 480.0 - 4.0 * (t - REF_START_IDX));
-    }
-    days.push({
-      date: dt,
-      weekday: 1,
-      curve,
-      fullMin: START_MIN + REF_START_IDX + 120,
-    });
-  }
-  const targetDate = addDays(baseDate, 10 * 7);
-  const model = trainModel(days, targetDate);
-  assert.ok(model, 'model should train');
+function syntheticShiftDay(date) {
+  return {
+    date,
+    weekday: weekdayFromDateStr(date),
+    curve: Array.from({ length: GRID_LEN }, (_, i) =>
+      Math.max(0, 480 - 4 * Math.max(0, i - REF_START_IDX))),
+    fullMin: 570,
+  };
+}
 
+function syntheticReplayDays({ start, calendarDays, weekdaysOnly, liveAtMinute, smoothedFree, rate }) {
+  return Array.from({ length: calendarDays }, (_, i) => syntheticShiftDay(addDays(start, i)))
+    .filter((d) => !weekdaysOnly || isWeekday(d.weekday))
+    .map((d) => {
+      const live = new Array(GRID_LEN).fill(null);
+      live[liveAtMinute - START_MIN] = [smoothedFree, rate];
+      return { ...d, live };
+    });
+}
+
+const warmTraining = {
+  calendarDays: 56, liveAtMinute: 540, rate: 4, smoothedFree: 80,
+  start: '2026-09-07', weekdaysOnly: true,
+};
+
+test('synthetic shift predictions match Rust golden vectors', () => {
+  const baseDate = '2026-09-07'; // Monday
+  const days = Array.from({ length: 10 }, (_, w) => syntheticShiftDay(addDays(baseDate, w * 7)));
+  const model = trainModel(days, addDays(baseDate, 10 * 7));
+  assert.ok(model, 'model should train');
   const vectors = [
     {
       args: [1, 540, 100.0, null, null],
@@ -88,10 +100,22 @@ test('synthetic shift predictions match Rust golden vectors', () => {
         predictedFullMin: null, remainingMins: null, willFillProb: 0.0,
       },
     },
+    {
+      args: [1, 540, 80, null, 4],
+      expected: {
+        isFull: false, p20FullMin: 560.0, p80FullMin: 570.0,
+        predictedFullMin: 560.0, remainingMins: 20.0, willFillProb: 1.0,
+      },
+      training: warmTraining,
+    },
   ];
 
-  for (const { args, expected } of vectors) {
-    const pred = predictAt(model, ...args);
+  for (const { args, expected, training } of vectors) {
+    const trained = training
+      ? trainModel(syntheticReplayDays(training), addDays(training.start, training.calendarDays))
+      : model;
+    assert.ok(trained, 'model should train');
+    const pred = predictAt(trained, ...args);
     const label = `predictAt(${JSON.stringify(args)})`;
     assert.ok(pred, `${label} should return a prediction`);
     for (const [field, value] of Object.entries(expected)) {
@@ -106,6 +130,60 @@ test('synthetic shift predictions match Rust golden vectors', () => {
       }
     }
   }
+});
+
+test('history replays sorted ticks at their original times and only shifts the template', () => {
+  const day = syntheticShiftDay('2026-11-09');
+  const start = shanghaiMs(2026, 11, 9, 7, 0);
+  const samples = Object.fromEntries(day.curve.map((free, i) => [start + i * 60000, free])
+    .filter((_, i) => i !== 120).reverse());
+  const [replayed] = buildDayCurvesFromDocs([{ date: day.date, samples }]);
+  assert.equal(replayed.fullMin, 570);
+  assert.equal(replayed.curve[119], 132);
+  assert.deepEqual(replayed.live[119], [130, 4]);
+  assert.equal(replayed.live[120], null);
+
+  // A later tick in the same minute replaces the snapshot, but not raw full truth.
+  samples[start + 149 * 60000 + 30000] = 0;
+  const [withTick] = buildDayCurvesFromDocs([{ date: day.date, samples }]);
+  assert.equal(withTick.fullMin, 569);
+  // The earlier of two equally close samples is 10.5 minutes back, with smoothed free of 50.
+  assert.deepEqual(withTick.live[149], [6, (50 - 6) / 10.5]);
+});
+
+test('calibration falls back cold, covers warm replay, and survives model cache serialization', () => {
+  const days = syntheticReplayDays(warmTraining);
+  const target = addDays(warmTraining.start, warmTraining.calendarDays);
+  const warm = trainModel(days, target);
+  const cold = trainModel(days.slice(0, 30), target); // 12 eligible residual days
+  const { bands, ...legacy } = warm;
+  const predict = (model, weekday = 1) => predictAt(model, weekday, 540, 80, null, 4);
+  assert.deepEqual(predict(cold), predict(legacy));
+  assert.equal(predict(cold).p80FullMin, 560);
+  assert.equal(predict(warm, 5).p80FullMin, 560);
+  assert.deepEqual(predict(JSON.parse(JSON.stringify(warm))), predict(warm));
+  assert.equal(predict(warm).p80FullMin, 570);
+  const evaluation = { ...days[0], date: target };
+  assert.deepEqual(trainModel([...days, { ...evaluation, fullMin: 700 }], target), { ...legacy, bands });
+
+  const reports = runCausalBacktest(days, 1);
+  assert.deepEqual(reports.map((r) => r.checkpointLabel), ['09:00']);
+  // The last training day is Friday; score a Monday to exercise a calibrated interval.
+  assert.equal(reports[0].calibratedDays, 0);
+  const [covered] = runCausalBacktest([...days, evaluation], 1);
+  assert.equal(covered.sampleDays, 1);
+  assert.equal(covered.intervalDays, 1);
+  assert.equal(covered.calibratedDays, 1);
+  assert.equal(covered.intervalCoverage, 1);
+  assert.equal(covered.meanWidthMins, 10);
+  assert.equal(covered.brierScore, 0);
+  assert.equal(covered.missingEtaRate, 0);
+  evaluation.live = evaluation.live.slice();
+  evaluation.live[540 - START_MIN] = [1000, null];
+  const [missed] = runCausalBacktest([...days, evaluation], 1);
+  assert.equal(missed.intervalCoverage, null);
+  assert.equal(missed.missingEtaRate, 1);
+  assert.equal(missed.brierScore, 1);
 });
 
 test('live tracker despikes glitches and locks full time', () => {
@@ -220,7 +298,7 @@ test('causal backtest evaluates rolling checkpoints strictly from earlier days',
       0
     ));
     if (sh.weekday <= 5) {
-      // Slight day-to-day rate variation (2.8..3.6/min) so all 4 checkpoints have remaining spaces
+      // Slight day-to-day rate variation (2.8..3.6/min).
       const rate = 2.8 + 0.2 * (days.length % 5);
       const curve = new Array(GRID_LEN).fill(480.0);
       for (let t = REF_START_IDX; t < GRID_LEN; t++) {
@@ -230,6 +308,7 @@ test('causal backtest evaluates rolling checkpoints strictly from earlier days',
         date: cursor,
         weekday: sh.weekday,
         curve,
+        live: curve.map((free, i) => [free, rate]),
         fullMin: START_MIN + REF_START_IDX + Math.ceil(480.0 / rate),
       });
     }
@@ -237,9 +316,9 @@ test('causal backtest evaluates rolling checkpoints strictly from earlier days',
   }
 
   const reports = runCausalBacktest(days, 6);
-  assert.equal(reports.length, 4);
+  assert.equal(reports.length, 5);
   for (const r of reports) {
-    assert.equal(r.sampleDays, 6);
+    assert.equal(r.sampleDays, r.checkpointLabel === '09:45' ? 5 : 6);
     assert.equal(r.fillAcc, 1.0);
     assert.ok(r.maeMins < 5.0, `expected low MAE on synthetic curves, got ${r.maeMins}`);
   }

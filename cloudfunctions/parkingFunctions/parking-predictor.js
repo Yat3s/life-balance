@@ -1,5 +1,6 @@
 const {
   diffDays,
+  getShanghaiParts,
   weekdayFromDateStr,
   isWeekday,
   formatMinOfDay,
@@ -16,9 +17,12 @@ const GRID_LEN = END_MIN - START_MIN + 1; // 331
 
 const HISTORY_LOOKBACK_DAYS = 90;
 const HALF_LIFE_DAYS = 42.0;
+const BACKTEST_HISTORY_DAYS = HISTORY_LOOKBACK_DAYS + 45;
 const BACKTEST_EVAL_DAYS = 20;
 const BACKTEST_MIN_TRAIN_DAYS = 15;
-const BACKTEST_CHECKPOINTS = [8 * 60 + 30, 9 * 60, 9 * 60 + 15, 9 * 60 + 30];
+const BACKTEST_CHECKPOINTS = [8 * 60 + 30, 9 * 60, 9 * 60 + 15, 9 * 60 + 30, 9 * 60 + 45];
+const MIN_RESIDUALS = 15;
+const MAX_RESIDUALS = 20;
 const MAX_SMOOTHED_STEP_DROP = 60.0;
 const LOCAL_RATE_WINDOW_MINS = 10;
 const LOCAL_RATE_MIN_SPAN_SECS = 5 * 60;
@@ -160,7 +164,7 @@ function interpolateGrid(grid, maxGap, maxEdge) {
   return out;
 }
 
-function buildSingleDayCurve(dateStr, weekday, grid) {
+function buildSingleDayCurve(dateStr, weekday, grid, replay = null) {
   let validCount = 0;
   for (let i = 0; i < grid.length; i++) {
     if (grid[i] !== null && grid[i] !== undefined && Number.isFinite(grid[i])) {
@@ -199,27 +203,49 @@ function buildSingleDayCurve(dateStr, weekday, grid) {
     return null; // skip stuck-sensor / scraper-stall cliff days
   }
 
-  let fullMin = null;
-  for (let i = 0; i < GRID_LEN; i++) {
-    if (raw[i] <= 0.0) {
-      fullMin = START_MIN + i;
-      break;
-    }
-  }
+  const fullIdx = replay ? -1 : raw.findIndex((v) => v <= 0.0);
 
   return {
     date: dateStr,
     weekday,
     curve: smoothed,
-    fullMin,
+    fullMin: replay ? replay.fullMin : fullIdx < 0 ? null : START_MIN + fullIdx,
+    live: replay ? replay.live : [],
   };
+}
+
+function replaySamples(date, samples, grid) {
+  const tracker = createLiveTracker();
+  const live = new Array(GRID_LEN).fill(null);
+  let fullMin = null;
+  const entries = Object.entries(samples)
+    .map(([ms, free]) => [Number(ms), free])
+    .filter(([ms, free]) => Number.isFinite(ms) && Number.isFinite(free))
+    .sort((a, b) => a[0] - b[0]);
+  for (const [ms, free] of entries) {
+    const sh = getShanghaiParts(ms);
+    const minute = sh.minOfDay;
+    if (sh.dateStr !== date || minute < START_MIN - 1 || minute > END_MIN) continue;
+    if (minute >= START_MIN && free <= 0 && fullMin === null) fullMin = minute;
+    if (minute >= START_MIN + REF_START_IDX) {
+      live[minute - START_MIN] = [
+        tracker.record(sh, Math.trunc(free)),
+        tracker.recentDropRatePerMin(sh.epochSecs),
+      ];
+    }
+    // Match the legacy Flux window end label for the template, not replay or truth.
+    if (minute < END_MIN) {
+      const i = minute + 1 - START_MIN;
+      grid[i] = grid[i] === null ? free : Math.min(grid[i], free);
+    }
+  }
+  return { fullMin, live };
 }
 
 function buildDayCurvesFromDocs(docs) {
   if (!Array.isArray(docs)) return [];
   const sorted = docs
-    .filter((doc) => doc && typeof doc.date === 'string' && doc.slots && typeof doc.slots === 'object')
-    .slice()
+    .filter((doc) => doc && typeof doc.date === 'string')
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 
   const days = [];
@@ -227,14 +253,19 @@ function buildDayCurvesFromDocs(docs) {
     const wd = Number.isInteger(doc.weekday) ? doc.weekday : weekdayFromDateStr(doc.date);
     if (!isWeekday(wd)) continue;
     const grid = new Array(GRID_LEN).fill(null);
-    for (const key of Object.keys(doc.slots)) {
-      const idx = Number(key);
-      const val = Number(doc.slots[key]);
-      if (Number.isInteger(idx) && idx >= 0 && idx < GRID_LEN && Number.isFinite(val)) {
-        grid[idx] = grid[idx] === null ? val : Math.min(grid[idx], val);
+    let replay = null;
+    if (doc.samples && typeof doc.samples === 'object' && Object.keys(doc.samples).length > 0) {
+      replay = replaySamples(doc.date, doc.samples, grid);
+    } else if (doc.slots && typeof doc.slots === 'object') {
+      for (const key of Object.keys(doc.slots)) {
+        const idx = Number(key);
+        const val = Number(doc.slots[key]);
+        if (Number.isInteger(idx) && idx >= 0 && idx < GRID_LEN && Number.isFinite(val)) {
+          grid[idx] = grid[idx] === null ? val : Math.min(grid[idx], val);
+        }
       }
     }
-    const dayCurve = buildSingleDayCurve(doc.date, wd, grid);
+    const dayCurve = buildSingleDayCurve(doc.date, wd, grid, replay);
     if (dayCurve) {
       days.push(dayCurve);
     }
@@ -318,10 +349,45 @@ function buildGroupTemplate(days, fallbackDays, refDateStr) {
 }
 
 function trainModel(days, refDateStr) {
-  const recent = days.filter((d) => {
+  return trainForMinutes(days, refDateStr,
+    Array.from({ length: GRID_LEN - REF_START_IDX }, (_, i) => START_MIN + REF_START_IDX + i));
+}
+
+function trainForMinutes(days, refDateStr, minutes) {
+  const history = days.filter((d) => {
     const age = diffDays(refDateStr, d.date);
     return age > 0 && age <= HISTORY_LOOKBACK_DAYS;
-  });
+  }).sort((a, b) => a.date.localeCompare(b.date));
+  const model = trainBase(history, refDateStr);
+  if (!model) return null;
+
+  const pools = Array.from({ length: GRID_LEN }, () => []);
+  for (let idx = BACKTEST_MIN_TRAIN_DAYS; idx < history.length; idx++) {
+    const day = history[idx];
+    if (day.fullMin == null || day.weekday === 5 || !day.live) continue;
+    let prior = null;
+    for (const minute of minutes) {
+      if (minute >= day.fullMin) break;
+      const i = minute - START_MIN;
+      const snapshot = day.live[i];
+      if (!snapshot || snapshot[0] <= 0) continue;
+      // Each residual uses a base model fit strictly before its own day.
+      if (!prior) prior = trainBase(history.slice(0, idx), day.date);
+      const [free, rate] = snapshot;
+      const eta = predictAt(prior, day.weekday, minute, free, null, rate).predictedFullMin;
+      if (eta !== null) {
+        if (pools[i].length === MAX_RESIDUALS) pools[i].shift();
+        pools[i].push(day.fullMin - eta);
+      }
+    }
+  }
+  model.bands = pools.map((errors) => errors.length < MIN_RESIDUALS ? null : [
+    Math.min(0, percentile(errors, 0.2)), Math.max(0, percentile(errors, 0.8)),
+  ]);
+  return model;
+}
+
+function trainBase(recent, refDateStr) {
   if (recent.length < 5) {
     return null;
   }
@@ -432,11 +498,16 @@ function predictAt(model, weekday, minOfDay, sNow, lockedFullMin = null, obsRate
     willFillProb = 0.0;
   }
 
-  const p20 = weightedQuantile(hitMins, hitW, 0.2);
+  let p20 = weightedQuantile(hitMins, hitW, 0.2);
   const p50Ens = weightedQuantile(hitMins, hitW, 0.5);
-  const p80 = weightedQuantile(hitMins, hitW, 0.8);
+  let p80 = weightedQuantile(hitMins, hitW, 0.8);
 
   const predMin = p50Ens !== null ? p50Ens : pointMin;
+  const band = model.bands?.[tI];
+  if (weekday >= 1 && weekday <= 4 && predMin !== null && band) {
+    p20 = Math.max(minOfDay, Math.min(predMin + band[0], p20 ?? predMin));
+    p80 = Math.min(END_MIN, Math.max(predMin + band[1], p80 ?? predMin));
+  }
   const remainingMins = predMin === null ? null : Math.max(0.0, predMin - minOfDay);
 
   return {
@@ -535,46 +606,58 @@ function runCausalBacktest(days, evalDays = BACKTEST_EVAL_DAYS) {
     return [];
   }
   const startIdx = Math.max(BACKTEST_MIN_TRAIN_DAYS, days.length - evalDays);
-  const reports = [];
+  const rows = new Map(BACKTEST_CHECKPOINTS.map((cp) => [cp, []]));
+  for (let idx = startIdx; idx < days.length; idx++) {
+    const day = days[idx];
+    if (!day.live?.some(Boolean)) continue;
+    const model = trainForMinutes(days.slice(0, idx), day.date, BACKTEST_CHECKPOINTS);
+    if (!model || model.totalWorkdays < BACKTEST_MIN_TRAIN_DAYS) continue;
+    for (const cp of BACKTEST_CHECKPOINTS) {
+      const i = cp - START_MIN;
+      const snapshot = day.live[i];
+      if (!snapshot || snapshot[0] <= 0 || (day.fullMin != null && day.fullMin <= cp)) continue;
+      const [free, rate] = snapshot;
+      const pred = predictAt(model, day.weekday, cp, free, null, rate);
+      const calibrated = day.weekday !== 5 && model.bands[i] !== null;
+      rows.get(cp).push({ actual: day.fullMin, pred, calibrated });
+    }
+  }
 
-  for (const cp of BACKTEST_CHECKPOINTS) {
-    const tI = cp - START_MIN;
+  const reports = [];
+  for (const [cp, samples] of rows) {
+    const fillTotal = samples.length;
+    if (fillTotal === 0) continue;
     const absErrs = [];
     const signedErrs = [];
     let fillHits = 0;
-    let fillTotal = 0;
-
-    for (let idx = startIdx; idx < days.length; idx++) {
-      const today = days[idx];
-      const sNow = today.curve[tI];
-      if (sNow <= 0.0) continue;
-
-      const model = trainModel(days.slice(0, idx), today.date);
-      if (!model) continue;
-
-      let obsRate = null;
-      if (tI >= REF_START_IDX + LOCAL_RATE_WINDOW_MINS) {
-        const prev = today.curve[tI - LOCAL_RATE_WINDOW_MINS];
-        obsRate = Math.max(0.0, (prev - sNow) / LOCAL_RATE_WINDOW_MINS);
+    let actualDays = 0;
+    let intervalDays = 0;
+    let calibratedDays = 0;
+    let covered = 0;
+    let brier = 0;
+    let width = 0;
+    for (const { actual, pred, calibrated } of samples) {
+      const actualFilled = actual != null;
+      actualDays += Number(actualFilled);
+      brier += (pred.willFillProb - Number(actualFilled)) ** 2;
+      const { p20FullMin, p80FullMin } = pred;
+      if (actualFilled && p20FullMin !== null && p80FullMin !== null) {
+        intervalDays++;
+        calibratedDays += Number(calibrated);
+        width += p80FullMin - p20FullMin;
+        covered += Number(actual >= p20FullMin && actual <= p80FullMin);
       }
-
-      const pred = predictAt(model, today.weekday, cp, sNow, null, obsRate);
-      if (!pred) continue;
-
-      const actualFilled = today.fullMin !== null;
-      fillTotal++;
       if ((pred.willFillProb >= 0.5) === actualFilled) {
         fillHits++;
       }
 
-      if (today.fullMin !== null && pred.predictedFullMin !== null && today.fullMin > cp) {
-        const err = pred.predictedFullMin - today.fullMin;
+      if (actualFilled && pred.predictedFullMin !== null) {
+        const err = pred.predictedFullMin - actual;
         signedErrs.push(err);
         absErrs.push(Math.abs(err));
       }
     }
 
-    if (fillTotal === 0) continue;
     const filledDays = absErrs.length;
     const maeMins =
       filledDays > 0 ? absErrs.reduce((a, b) => a + b, 0) / filledDays : 0.0;
@@ -593,6 +676,12 @@ function runCausalBacktest(days, evalDays = BACKTEST_EVAL_DAYS) {
       biasMins,
       p90AbsErrMins,
       fillAcc,
+      brierScore: brier / fillTotal,
+      intervalDays,
+      calibratedDays,
+      intervalCoverage: intervalDays ? covered / intervalDays : null,
+      meanWidthMins: intervalDays ? width / intervalDays : null,
+      missingEtaRate: actualDays ? (actualDays - filledDays) / actualDays : null,
     });
   }
 
@@ -609,6 +698,7 @@ module.exports = {
   GRID_LEN,
   HISTORY_LOOKBACK_DAYS,
   HALF_LIFE_DAYS,
+  BACKTEST_HISTORY_DAYS,
   BACKTEST_EVAL_DAYS,
   BACKTEST_MIN_TRAIN_DAYS,
   BACKTEST_CHECKPOINTS,
